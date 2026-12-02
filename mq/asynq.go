@@ -30,6 +30,11 @@ const startDelay = 200 * time.Millisecond
 // 代价是给 Redis 增加轻量轮询压力（空闲 worker 约每 100ms 一次），少量 worker 可忽略。
 const defaultTaskCheckInterval = 100 * time.Millisecond
 
+// fallbackPollDelay 结果订阅可用时，首次兜底轮询 GetTaskInfo 前的等待时间。
+// 正常情况结果经 Pub/Sub 送达，不需要轮询；只有 Pub/Sub 丢消息（如连接重连窗口）时才靠轮询补到结果，
+// 代价是这种少见情况下最多晚约 500ms 拿到结果。
+const fallbackPollDelay = 500 * time.Millisecond
+
 // AsynqMessageQueue 基于 asynq（Redis 后端）实现的消息队列
 type AsynqMessageQueue struct {
 	Namespace    string
@@ -244,9 +249,10 @@ func (b *AsynqMessageQueue) Subscribe(topic string, handler ConsumerHandler) err
 	b.scheduleStart()
 	isNew := b.handleTopic(topic, func(ctx context.Context, task *asynq.Task) error {
 		// 格式错误，直接返回nil，不用重试
-		topicKey = b.getTopicKey(topic)
-		if task.Type() != topicKey {
-			log.Printf("handler error for topic %s: %s, not type", topicKey, task.Type())
+		// 用局部变量：handler 会被多个 worker goroutine 并发执行，写外层捕获的 topicKey 会产生数据竞争
+		handlerTopicKey := b.getTopicKey(topic)
+		if task.Type() != handlerTopicKey {
+			log.Printf("handler error for topic %s: %s, not type", handlerTopicKey, task.Type())
 			return nil
 		}
 		ev, err := conv.Convert[*Event](task.Payload())
@@ -484,8 +490,20 @@ func (b *AsynqMessageQueue) Request(ctx context.Context, event *Event) (*httputi
 	return b.waitResult(ctx, taskID, b.getTopicKey(event.Topic), resultCh)
 }
 
-// waitResult Pub/Sub 实时推送（快路径）+ Inspector 周期轮询（正确性兜底）
+// taskCheckResult 一次后台兜底轮询的结果
+type taskCheckResult struct {
+	resp *httputil.CommResponse
+	done bool
+	err  error
+}
+
+// waitResult Pub/Sub 实时推送（快路径）+ Inspector 后台轮询（正确性兜底）
 // queueName 为任务所在队列名（topicKey）；inspector.GetTaskInfo 是单队列查找，传错队列会导致兜底静默失效
+//
+// 结果订阅在投递任务前已登记并经 Ping 确认生效，正常情况下结果一定经 Pub/Sub 送达，
+// 因此有订阅时不再一开始就同步查 GetTaskInfo（每次 2 次 Redis 往返，跨地域时约占单次调用的 2/3 耗时），
+// 而是延后 fallbackPollDelay 再开始兜底轮询；轮询放到后台 goroutine，不阻塞 Pub/Sub 结果的接收。
+// 订阅不可用（resultCh 为 nil 或已关闭）时立即开始轮询。
 func (b *AsynqMessageQueue) waitResult(ctx context.Context, taskID, queueName string, resultCh <-chan string) (*httputil.CommResponse, error) {
 	inspector := b.getInspector()
 
@@ -495,17 +513,20 @@ func (b *AsynqMessageQueue) waitResult(ctx context.Context, taskID, queueName st
 	}
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	ticker := time.NewTicker(b.pollInterval())
-	defer ticker.Stop()
+
+	interval := b.pollInterval()
+	firstPollDelay := time.Duration(0)
+	if resultCh != nil {
+		firstPollDelay = max(fallbackPollDelay, interval)
+	}
+	pollTimer := time.NewTimer(firstPollDelay)
+	defer pollTimer.Stop()
+
+	// 缓冲 1：同一时刻最多一个后台查询，调用方提前返回时 goroutine 也能写入后退出，不会泄漏
+	checkCh := make(chan taskCheckResult, 1)
+	checking := false
 
 	for {
-		// 每轮主动查一次：覆盖「结果早于订阅生效已发布」与「Pub/Sub 消息丢失」两种情况
-		if inspector != nil {
-			if resp, done, err := b.checkTaskResult(inspector, queueName, taskID); done {
-				return resp, err
-			}
-		}
-
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -513,7 +534,10 @@ func (b *AsynqMessageQueue) waitResult(ctx context.Context, taskID, queueName st
 			return nil, fmt.Errorf("call: wait result timeout for task %s, timeout: %s", taskID, b.Timeout)
 		case payload, ok := <-resultCh: // resultCh 为 nil 时该 case 永久阻塞，不影响其余分支
 			if !ok {
-				resultCh = nil // hub 已关闭，退化为纯轮询
+				resultCh = nil // hub 已关闭，退化为纯轮询，立即查一次
+				if !checking {
+					resetTimer(pollTimer, 0)
+				}
 				continue
 			}
 			resp := &httputil.CommResponse{}
@@ -524,10 +548,34 @@ func (b *AsynqMessageQueue) waitResult(ctx context.Context, taskID, queueName st
 				return resp, fmt.Errorf("%s", resp.Message)
 			}
 			return resp, nil
-		case <-ticker.C:
-			// 回到循环顶部再查一次任务终态
+		case <-pollTimer.C:
+			if inspector == nil {
+				continue
+			}
+			checking = true
+			go func() {
+				resp, done, err := b.checkTaskResult(inspector, queueName, taskID)
+				checkCh <- taskCheckResult{resp: resp, done: done, err: err}
+			}()
+		case r := <-checkCh:
+			checking = false
+			if r.done {
+				return r.resp, r.err
+			}
+			pollTimer.Reset(interval)
 		}
 	}
+}
+
+// resetTimer 安全重置 timer：先停止并排空可能残留的触发信号，再按新时长启动
+func resetTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
 }
 
 // pollInterval 兜底轮询间隔：快任务能很快补到结果，慢任务不过度压 Redis

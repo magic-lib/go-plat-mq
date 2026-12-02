@@ -217,3 +217,104 @@ func TestSubscribeAfterStart(t *testing.T) {
 	}
 	t.Logf("dynamic subscribe after Start OK, resp: %+v", resp.Data)
 }
+
+// TestWaitResult_PubSubFastPath 验证有订阅时结果直接经 Pub/Sub 返回，不等待兜底轮询。
+// 任务并不存在于队列中，若仍依赖 GetTaskInfo 则只能等到超时。
+func TestWaitResult_PubSubFastPath(t *testing.T) {
+	bus := newInternalBus(t, "demo-fastpath", 5*time.Second)
+	defer bus.Close()
+
+	resultCh := make(chan string, 1)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		resultCh <- `{"data":"pong"}`
+	}()
+
+	start := time.Now()
+	resp, err := bus.waitResult(context.Background(), uuid.NewString(), bus.getTopicKey("fast.path"), resultCh)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("wait result error: %v", err)
+	}
+	if resp == nil || resp.Data != "pong" {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+	if elapsed >= fallbackPollDelay {
+		t.Fatalf("fast path should not wait for fallback polling, elapsed: %s", elapsed)
+	}
+}
+
+// TestWaitResult_PubSubLostFallback 验证 Pub/Sub 消息丢失时，延后的兜底轮询仍能拿到结果。
+func TestWaitResult_PubSubLostFallback(t *testing.T) {
+	bus := newInternalBus(t, "demo-pubsub-lost", 15*time.Second)
+	defer bus.Close()
+
+	topic := "pubsub.lost"
+	if err := bus.Subscribe(topic, func(ctx context.Context, event *Event) (any, error) {
+		return "pong", nil
+	}); err != nil {
+		t.Fatalf("subscribe error: %v", err)
+	}
+
+	event := &Event{
+		Id:      uuid.NewString(),
+		Topic:   topic,
+		Payload: &internalTestPayload{Name: "ping"},
+	}
+	if _, err := bus.Publish(context.Background(), event); err != nil {
+		t.Fatalf("publish error: %v", err)
+	}
+
+	// 永远收不到消息的 resultCh，模拟 Pub/Sub 丢消息
+	lostCh := make(chan string)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	resp, err := bus.waitResult(ctx, event.Id, bus.getTopicKey(topic), lostCh)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("fallback polling failed: %v", err)
+	}
+	if resp == nil || resp.Data != "pong" {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+	if elapsed < fallbackPollDelay {
+		t.Fatalf("fallback polling should start after %s, elapsed: %s", fallbackPollDelay, elapsed)
+	}
+}
+
+// TestWaitResult_HubClosedFallback 验证订阅通道被关闭后立即退化为轮询，而不是等到 fallbackPollDelay。
+func TestWaitResult_HubClosedFallback(t *testing.T) {
+	bus := newInternalBus(t, "demo-hub-closed", 15*time.Second)
+	defer bus.Close()
+
+	topic := "hub.closed"
+	if err := bus.Subscribe(topic, func(ctx context.Context, event *Event) (any, error) {
+		return "pong", nil
+	}); err != nil {
+		t.Fatalf("subscribe error: %v", err)
+	}
+
+	event := &Event{
+		Id:      uuid.NewString(),
+		Topic:   topic,
+		Payload: &internalTestPayload{Name: "ping"},
+	}
+	if _, err := bus.Publish(context.Background(), event); err != nil {
+		t.Fatalf("publish error: %v", err)
+	}
+
+	closedCh := make(chan string)
+	close(closedCh)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	resp, err := bus.waitResult(ctx, event.Id, bus.getTopicKey(topic), closedCh)
+	if err != nil {
+		t.Fatalf("polling after hub closed failed: %v", err)
+	}
+	if resp == nil || resp.Data != "pong" {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+}
