@@ -239,8 +239,8 @@ func TestWaitResult_PubSubFastPath(t *testing.T) {
 	if resp == nil || resp.Data != "pong" {
 		t.Fatalf("unexpected resp: %+v", resp)
 	}
-	if elapsed >= fallbackPollDelay {
-		t.Fatalf("fast path should not wait for fallback polling, elapsed: %s", elapsed)
+	if elapsed >= fallbackPollDelay(0)+fallbackPollDelay(1) {
+		t.Fatalf("fast path should return right after Pub/Sub result, elapsed: %s", elapsed)
 	}
 }
 
@@ -279,12 +279,13 @@ func TestWaitResult_PubSubLostFallback(t *testing.T) {
 	if resp == nil || resp.Data != "pong" {
 		t.Fatalf("unexpected resp: %+v", resp)
 	}
-	if elapsed < fallbackPollDelay {
-		t.Fatalf("fallback polling should start after %s, elapsed: %s", fallbackPollDelay, elapsed)
+	// 首次兜底轮询在 50ms 后发起；快任务丢 Pub/Sub 消息时应很快补到结果，不必等满 500ms
+	if elapsed < fallbackPollDelay(0) {
+		t.Fatalf("fallback polling should start after %s, elapsed: %s", fallbackPollDelay(0), elapsed)
 	}
 }
 
-// TestWaitResult_HubClosedFallback 验证订阅通道被关闭后立即退化为轮询，而不是等到 fallbackPollDelay。
+// TestWaitResult_HubClosedFallback 验证订阅通道被关闭后立即退化为轮询，而不是继续阶梯等待。
 func TestWaitResult_HubClosedFallback(t *testing.T) {
 	bus := newInternalBus(t, "demo-hub-closed", 15*time.Second)
 	defer bus.Close()
@@ -316,5 +317,18 @@ func TestWaitResult_HubClosedFallback(t *testing.T) {
 	}
 	if resp == nil || resp.Data != "pong" {
 		t.Fatalf("unexpected resp: %+v", resp)
+	}
+}
+
+// TestFallbackPollDelay 验证兜底轮询的阶梯等待：50 → 100 → 200 → 300 → 500，之后固定 500ms
+func TestFallbackPollDelay(t *testing.T) {
+	want := []time.Duration{
+		50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond,
+		300 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond,
+	}
+	for i, w := range want {
+		if got := fallbackPollDelay(i); got != w {
+			t.Fatalf("attempt %d: got %s, want %s", i, got, w)
+		}
 	}
 }
