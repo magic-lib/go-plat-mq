@@ -332,3 +332,56 @@ func TestFallbackPollDelay(t *testing.T) {
 		}
 	}
 }
+
+// TestWarmup 验证预热后结果订阅已就绪（首次 Request 无需现场建订阅），重复预热安全，关闭后预热返回错误。
+func TestWarmup(t *testing.T) {
+	bus := newInternalBus(t, "demo-warmup", 5*time.Second)
+
+	bus.hubMu.Lock()
+	hubBefore := bus.hub
+	bus.hubMu.Unlock()
+	if hubBefore != nil {
+		t.Fatalf("result hub should be lazily started")
+	}
+
+	if err := bus.Warmup(context.Background()); err != nil {
+		t.Fatalf("warmup error: %v", err)
+	}
+	bus.hubMu.Lock()
+	hub := bus.hub
+	bus.hubMu.Unlock()
+	if hub == nil {
+		t.Fatalf("result hub should be started after warmup")
+	}
+
+	// 重复预热：复用同一个订阅，不重建
+	if err := bus.Warmup(context.Background()); err != nil {
+		t.Fatalf("second warmup error: %v", err)
+	}
+	bus.hubMu.Lock()
+	same := bus.hub == hub
+	bus.hubMu.Unlock()
+	if !same {
+		t.Fatalf("repeated warmup should reuse the result hub")
+	}
+
+	// 预热后 Request 正常拿到结果
+	topic := "warmup.request"
+	if err := bus.Subscribe(topic, func(ctx context.Context, event *Event) (any, error) {
+		return "pong", nil
+	}); err != nil {
+		t.Fatalf("subscribe error: %v", err)
+	}
+	resp, err := bus.Request(context.Background(), &Event{Topic: topic, Payload: &internalTestPayload{Name: "ping"}})
+	if err != nil {
+		t.Fatalf("request after warmup error: %v", err)
+	}
+	if resp == nil || resp.Data != "pong" {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+
+	bus.Close()
+	if err := bus.Warmup(context.Background()); err == nil {
+		t.Fatalf("warmup on closed bus should fail")
+	}
+}

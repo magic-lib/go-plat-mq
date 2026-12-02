@@ -400,6 +400,38 @@ func (b *AsynqMessageQueue) startResultHub() error {
 	return nil
 }
 
+// Warmup 预热同步调用（Request）所需的连接，可重复调用：
+//   - 启动共享结果订阅（已启动则跳过），避免首次 Request 现场建立 Pub/Sub 连接；
+//   - Ping 一次投递连接，让连接池保有可用连接，也可定时调用用于保活，避免空闲连接被回收后首次调用重新建连。
+//
+// 跨地域访问 Redis 时每次往返可达数百毫秒，进程启动后首次 Request 现场建连会多出数秒，
+// 调用方可在启动或配置变更后异步调用本方法，把建连开销挪到业务调用之前。
+func (b *AsynqMessageQueue) Warmup(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	b.mu.RLock()
+	closed := b.closed
+	pushClient := b.pushClient
+	b.mu.RUnlock()
+	if closed {
+		return fmt.Errorf("bus is closed")
+	}
+	if err := b.startResultHub(); err != nil {
+		return fmt.Errorf("warmup result hub: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pushClient == nil {
+		return fmt.Errorf("push client is nil")
+	}
+	if err := pushClient.Ping(); err != nil {
+		return fmt.Errorf("warmup ping redis: %w", err)
+	}
+	return nil
+}
+
 // stopResultHub 关闭共享订阅并唤醒所有仍在等待的调用方
 func (b *AsynqMessageQueue) stopResultHub() {
 	b.hubMu.Lock()
