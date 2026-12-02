@@ -30,10 +30,25 @@ const startDelay = 200 * time.Millisecond
 // 代价是给 Redis 增加轻量轮询压力（空闲 worker 约每 100ms 一次），少量 worker 可忽略。
 const defaultTaskCheckInterval = 100 * time.Millisecond
 
-// fallbackPollDelay 结果订阅可用时，首次兜底轮询 GetTaskInfo 前的等待时间。
-// 正常情况结果经 Pub/Sub 送达，不需要轮询；只有 Pub/Sub 丢消息（如连接重连窗口）时才靠轮询补到结果，
-// 代价是这种少见情况下最多晚约 500ms 拿到结果。
-const fallbackPollDelay = 500 * time.Millisecond
+// fallbackPollDelays 结果订阅可用时兜底轮询 GetTaskInfo 的阶梯式等待：第 1 次等 50ms、第 2 次 100ms、
+// 第 3 次 200ms、第 4 次 300ms、第 5 次及以后都等 500ms。
+// 正常情况结果经 Pub/Sub 送达，轮询只为 Pub/Sub 丢消息（如连接重连窗口）兜底：
+// 前几次间隔短，快任务丢消息时也能很快补到结果；之后拉长到 500ms，慢任务不过度压 Redis。
+var fallbackPollDelays = []time.Duration{
+	50 * time.Millisecond,
+	100 * time.Millisecond,
+	200 * time.Millisecond,
+	300 * time.Millisecond,
+	500 * time.Millisecond,
+}
+
+// fallbackPollDelay 第 attempt 次（从 0 开始）兜底轮询前的等待时间，超出阶梯后固定取最后一档
+func fallbackPollDelay(attempt int) time.Duration {
+	if attempt < len(fallbackPollDelays) {
+		return fallbackPollDelays[attempt]
+	}
+	return fallbackPollDelays[len(fallbackPollDelays)-1]
+}
 
 // AsynqMessageQueue 基于 asynq（Redis 后端）实现的消息队列
 type AsynqMessageQueue struct {
@@ -502,8 +517,8 @@ type taskCheckResult struct {
 //
 // 结果订阅在投递任务前已登记并经 Ping 确认生效，正常情况下结果一定经 Pub/Sub 送达，
 // 因此有订阅时不再一开始就同步查 GetTaskInfo（每次 2 次 Redis 往返，跨地域时约占单次调用的 2/3 耗时），
-// 而是延后 fallbackPollDelay 再开始兜底轮询；轮询放到后台 goroutine，不阻塞 Pub/Sub 结果的接收。
-// 订阅不可用（resultCh 为 nil 或已关闭）时立即开始轮询。
+// 而是按 fallbackPollDelays 阶梯式等待后兜底轮询；轮询放到后台 goroutine，不阻塞 Pub/Sub 结果的接收。
+// 订阅不可用（resultCh 为 nil 或已关闭）时立即开始轮询，之后按 pollInterval 周期查。
 func (b *AsynqMessageQueue) waitResult(ctx context.Context, taskID, queueName string, resultCh <-chan string) (*httputil.CommResponse, error) {
 	inspector := b.getInspector()
 
@@ -515,9 +530,18 @@ func (b *AsynqMessageQueue) waitResult(ctx context.Context, taskID, queueName st
 	defer timer.Stop()
 
 	interval := b.pollInterval()
+	pollAttempt := 0 // 有订阅时已进行的兜底轮询次数，决定下一次的阶梯等待
+	nextPollDelay := func() time.Duration {
+		if resultCh == nil {
+			return interval
+		}
+		d := fallbackPollDelay(pollAttempt)
+		pollAttempt++
+		return d
+	}
 	firstPollDelay := time.Duration(0)
 	if resultCh != nil {
-		firstPollDelay = max(fallbackPollDelay, interval)
+		firstPollDelay = nextPollDelay()
 	}
 	pollTimer := time.NewTimer(firstPollDelay)
 	defer pollTimer.Stop()
@@ -562,7 +586,7 @@ func (b *AsynqMessageQueue) waitResult(ctx context.Context, taskID, queueName st
 			if r.done {
 				return r.resp, r.err
 			}
-			pollTimer.Reset(interval)
+			pollTimer.Reset(nextPollDelay())
 		}
 	}
 }
